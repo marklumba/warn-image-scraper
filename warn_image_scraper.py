@@ -425,8 +425,7 @@ def find_product_url(driver, mpn, url_index=None):
         if hits:
             if len(hits) > 1:
                 logging.warning(
-                    f"MPN {mpn}: {len(hits)} products match in the sitemap, "
-                    f"using {hits[0]} (others: {hits[1:3]})"
+                    f"MPN {mpn}: {len(hits)} products match in the sitemap, using {hits[0]}"
                 )
             return hits[0], "OK (sitemap)"
 
@@ -1226,6 +1225,7 @@ def main(test_mpns=None):
                         "Inventory Number": inv,
                         "MPN": mpn,
                         "Status": status,
+                        "Source URL": url,
                     })
 
                     flag("Product not found - check")
@@ -1265,12 +1265,15 @@ def main(test_mpns=None):
 
                     verified, identity_evidence = verify_product_identity(driver, mpn, url)
                     if not verified:
+
                         rejected_title = title
                         logging.error(
                             f"MPN {mpn} ({inv}): product identity verification failed; "
                             f"no images scraped: {url} | {identity_evidence} | page title '{rejected_title}'"
                         )
-                        title = ""  # don't associate wrong product with requested MPN
+
+                        # Keep wrong title out of Excel association.
+                        title = ""
 
                         log_rows.append({
                             "Inventory Number": inv,
@@ -1280,9 +1283,11 @@ def main(test_mpns=None):
                             "Note": identity_evidence,
                             "Source URL": url,
                         })
+
                         flag("Wrong product / identity unverified - check")
 
                     else:
+
                         # -------------------------------------
                         # VALID PRODUCT: COLLECT GALLERY IMAGES
                         # -------------------------------------
@@ -1298,6 +1303,7 @@ def main(test_mpns=None):
                             )
 
                         if not urls:
+
                             logging.warning(f"MPN {mpn} ({inv}): no gallery images found")
                             log_rows.append({
                                 "Inventory Number": inv,
@@ -1309,6 +1315,7 @@ def main(test_mpns=None):
                             })
 
                         else:
+
                             if expected is not None and expected != count:
                                 logging.warning(
                                     f"MPN {mpn} ({inv}): gallery says {expected} images, found {count}"
@@ -1321,7 +1328,9 @@ def main(test_mpns=None):
                             # ---------------------------------
 
                             for idx, img_url in enumerate(urls, start=1):
+
                                 path = image_path(inv, idx)
+
                                 row = {
                                     "Inventory Number": inv,
                                     "MPN": mpn,
@@ -1332,7 +1341,9 @@ def main(test_mpns=None):
                                 }
 
                                 try:
+
                                     if SKIP_EXISTING and path.exists():
+
                                         with Image.open(path) as existing:
                                             row.update(
                                                 Width=existing.width,
@@ -1340,15 +1351,19 @@ def main(test_mpns=None):
                                                 Status="Skipped (already exists)",
                                                 Note=identity_evidence,
                                             )
+
                                     else:
+
                                         img, note = process_image(fetch_bytes(driver, img_url))
                                         save_image(img, path)
+
                                         row.update(
                                             Width=img.width,
                                             Height=img.height,
                                             Status="OK",
                                             Note="; ".join([n for n in [identity_evidence, note] if n]),
                                         )
+
                                         if img.width != TARGET_WIDTH:
                                             row["Status"] = f"CHECK - width is {img.width}, not {TARGET_WIDTH}"
 
@@ -1357,6 +1372,7 @@ def main(test_mpns=None):
                                     )
 
                                 except Exception as e:
+
                                     logging.error(f"MPN {mpn} image {idx} failed: {e}")
                                     row["Status"] = f"ERROR: {e}"
                                     row["Note"] = identity_evidence
@@ -1412,6 +1428,6 @@ if __name__ == "__main__":
     # Uncomment to test selected MPNs.
     #
     #main(test_mpns=["85360", "101450", "80156"])
-    main(test_mpns=["110200"])  # Test a few SKUs
+    #main(test_mpns=["110200", "37509", "109515"])  # Test a few SKUs
     # FULL RUN:
-    # main()
+    main()
