@@ -64,7 +64,7 @@ from selenium.common.exceptions import TimeoutException, NoSuchElementException
 WEBSITE = "https://www.warn.com/"
 SEARCH_URL = "https://www.warn.com/search?q={mpn}"
 
-INPUT_FILE = r"Warn_Scrape_List_2026-11-16.xlsx"
+INPUT_FILE = r"WARN_Scrape_List_2026-12-15.xlsx"
 
 ELEMENT_WAIT_TIME = 20
 PAGE_PAUSE = 3
@@ -323,160 +323,339 @@ fetch(
 """
 
 
+def _slug_has_exact_mpn(url, mpn):
+    """True only when the product handle contains the complete MPN token."""
+    handle = (url or "").split("/products/")[-1].split("?")[0].strip("/").lower()
+    token = re.compile(
+        r"(?:^|[^a-z0-9])" + re.escape(str(mpn).lower()) + r"(?:$|[^a-z0-9])"
+    )
+    return bool(token.search(handle))
+
+
 def _product_links(driver, mpn):
-    """
-    Return:
-      - all product links on the page
-      - product links whose URL contains the MPN
-    """
-
+    """Return all product links and links whose handles contain an exact MPN token."""
     hrefs = []
-
-    for a in driver.find_elements(
-        By.CSS_SELECTOR,
-        'a[href*="/products/"]',
-    ):
-
-        h = (
-            a.get_attribute("href") or ""
-        ).split("?")[0]
-
+    for a in driver.find_elements(By.CSS_SELECTOR, 'a[href*="/products/"]'):
+        h = (a.get_attribute("href") or "").split("?")[0]
         if "/products/" in h and h not in hrefs:
             hrefs.append(h)
-
-    exact = [
-        h for h in hrefs
-        if mpn in h.split("/products/")[-1]
-    ]
-
-    return hrefs, exact
+    return hrefs, [h for h in hrefs if _slug_has_exact_mpn(h, mpn)]
 
 
 def _suggest_urls(driver, mpn):
     """Product URLs returned by predictive search."""
-
     try:
         driver.set_script_timeout(30)
-
-        res = driver.execute_async_script(
-            _SUGGEST_JS,
-            mpn,
-        )
-
+        res = driver.execute_async_script(_SUGGEST_JS, mpn)
         if not isinstance(res, str) or res.startswith("ERR:"):
             return []
-
         products = (
             json.loads(res)
             .get("resources", {})
             .get("results", {})
             .get("products", [])
         )
-
         urls = [
             urljoin(WEBSITE, p.get("url", "")).split("?")[0]
             for p in products
             if p.get("url")
         ]
-
-        return [
-            u for u in urls
-            if mpn in u.split("/products/")[-1]
-        ]
-
+        return [u for u in urls if _slug_has_exact_mpn(u, mpn)]
     except Exception as e:
-        logging.warning(
-            f"Predictive search failed for {mpn}: {e}"
-        )
-
+        logging.warning(f"Predictive search failed for {mpn}: {e}")
         return []
+
+
+def _candidate_product_urls(driver, mpn):
+    """Collect candidate product URLs from search results and predictive search (deduped)."""
+    candidates = []
+    try:
+        hrefs, _ = _product_links(driver, mpn)
+        candidates.extend(hrefs)
+    except Exception:
+        pass
+    try:
+        for m in re.finditer(
+            r'href=["\']([^"\']*/products/[^"\']+)["\']',
+            driver.page_source or "",
+            re.I,
+        ):
+            candidates.append(urljoin(WEBSITE, m.group(1)).split("?")[0])
+    except Exception:
+        pass
+    try:
+        driver.set_script_timeout(30)
+        res = driver.execute_async_script(_SUGGEST_JS, mpn)
+        if isinstance(res, str) and not res.startswith("ERR:"):
+            products = (
+                json.loads(res)
+                .get("resources", {})
+                .get("results", {})
+                .get("products", [])
+            )
+            for p in products:
+                u = urljoin(WEBSITE, p.get("url", "")).split("?")[0]
+                if u and "/products/" in u:
+                    candidates.append(u)
+    except Exception:
+        pass
+
+    seen, out = set(), []
+    for u in candidates:
+        k = (u or "").split("?")[0].rstrip("/")
+        if k and k not in seen and "/products/" in k:
+            seen.add(k)
+            out.append(k)
+    return out
 
 
 # ---------------- Find Product URL ----------------
 
 def find_product_url(driver, mpn, url_index=None):
     """
-    Return (product URL, status).
-
-    Search order:
-      1. Product sitemap
-      2. Search page exact URL match
-      3. Predictive search exact URL match
-      4. First search result as a last-resort candidate
-
-    IMPORTANT:
-    The last-resort candidate is NOT considered a valid product.
-    The caller must independently validate the MPN on the page.
+    Return (product URL, status) for an MPN. Tried in this order:
+      1. the site's product sitemap (url_index)
+      2. the search page, waiting for a result whose URL contains the MPN
+      3. the site's predictive search
+      4. candidate product pages whose variant/SKU metadata contains the exact MPN
+      5. otherwise return NOT FOUND; never substitute an unrelated first search result
     """
-
     if url_index:
-
-        hits = url_from_index(
-            url_index,
-            mpn,
-        )
-
+        hits = url_from_index(url_index, mpn)
         if hits:
-
             if len(hits) > 1:
                 logging.warning(
-                    f"MPN {mpn}: {len(hits)} products match "
-                    f"in the sitemap, using {hits[0]}"
+                    f"MPN {mpn}: {len(hits)} products match in the sitemap, "
+                    f"using {hits[0]} (others: {hits[1:3]})"
                 )
-
             return hits[0], "OK (sitemap)"
 
-    driver.get(
-        SEARCH_URL.format(mpn=quote(mpn))
-    )
-
+    driver.get(SEARCH_URL.format(mpn=quote(mpn)))
     time.sleep(PAGE_PAUSE)
 
     if "/products/" in driver.current_url:
-        return (
-            driver.current_url.split("?")[0],
-            "OK (direct)",
+        direct_url = driver.current_url.split("?")[0]
+        if _slug_has_exact_mpn(direct_url, mpn):
+            return direct_url, "OK (direct URL match)"
+        logging.warning(
+            f"MPN {mpn}: search redirected to a product with a different handle: {direct_url}"
         )
 
     try:
-        WebDriverWait(
-            driver,
-            SEARCH_RESULT_WAIT,
-        ).until(
+        WebDriverWait(driver, SEARCH_RESULT_WAIT).until(
             lambda d: _product_links(d, mpn)[1]
         )
-
     except TimeoutException:
         pass
 
-    hrefs, exact = _product_links(
-        driver,
-        mpn,
-    )
-
+    hrefs, exact = _product_links(driver, mpn)
     if exact:
         return exact[0], "OK"
 
-    suggested = _suggest_urls(
-        driver,
-        mpn,
-    )
-
+    suggested = _suggest_urls(driver, mpn)
     if suggested:
         return suggested[0], "OK (predictive search)"
 
-    logging.warning(
-        f"MPN {mpn}: not found in sitemap, "
-        "search results or predictive search"
-    )
+    candidates = _candidate_product_urls(driver, mpn)
 
-    if hrefs:
-        return (
-            hrefs[0],
-            "CHECK - MPN not in URL (first result used)",
+    def _add_candidate(u):
+        k = (u or "").split("?")[0].rstrip("/")
+        if k and "/products/" in k and k not in candidates:
+            candidates.append(k)
+
+    try:
+        from urllib.request import Request, urlopen
+
+        req = Request(SEARCH_URL.format(mpn=quote(mpn)), headers={"User-Agent": "Mozilla/5.0"})
+        with urlopen(req, timeout=20) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        for m in re.finditer(r'href=["\']([^"\']*/products/[^"\']+)["\']', html or "", re.I):
+            _add_candidate(urljoin(WEBSITE, m.group(1)))
+        for m in re.finditer(r'\\/products\\/([a-z0-9\-]+)', html or "", re.I):
+            _add_candidate(urljoin(WEBSITE, "/products/" + m.group(1)))
+    except Exception as e:
+        logging.warning(f"MPN {mpn}: HTML search fallback failed: {e}")
+
+    try:
+        from urllib.request import Request, urlopen
+
+        sug_url = urljoin(
+            WEBSITE,
+            f"/search/suggest.json?q={quote(mpn)}&resources[type]=product&resources[limit]=10",
+        )
+        req = Request(sug_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        for p in payload.get("resources", {}).get("results", {}).get("products", []):
+            if p.get("url"):
+                _add_candidate(urljoin(WEBSITE, p["url"]))
+    except Exception as e:
+        logging.debug(f"MPN {mpn}: HTTP suggest fallback failed: {e}")
+
+    try:
+        from urllib.request import Request, urlopen
+
+        expected = _normalise_identifier(mpn)
+        page = 1
+        while page <= 10:
+            purl = urljoin(WEBSITE, f"/products.json?limit=250&page={page}")
+            req = Request(purl, headers={"User-Agent": "Mozilla/5.0"})
+            with urlopen(req, timeout=30) as resp:
+                pdata = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            products = pdata.get("products", []) or []
+            if not products:
+                break
+            for p in products:
+                handle = (p.get("handle") or "").strip()
+                if not handle:
+                    continue
+                matched = False
+                for v in p.get("variants", []) or []:
+                    sku = _normalise_identifier(v.get("sku"))
+                    v_mpn = _normalise_identifier(
+                        v.get("barcode") or v.get("mpn") or v.get("metafields_global_unique_id")
+                    )
+                    if sku == expected or v_mpn == expected or sku == "W36" + expected:
+                        matched = True
+                        break
+                if not matched:
+                    tags = " ".join(p.get("tags", [])) if isinstance(p.get("tags"), list) else str(p.get("tags", ""))
+                    if re.search(r'(?:^|[^A-Z0-9])' + re.escape(str(mpn)) + r'(?:$|[^A-Z0-9])', tags.upper()):
+                        matched = True
+                if matched:
+                    _add_candidate(urljoin(WEBSITE, f"/products/{handle}"))
+            page += 1
+    except Exception as e:
+        logging.warning(f"MPN {mpn}: products.json fallback failed: {e}")
+
+    for cand in candidates[:20]:
+        try:
+            driver.get(cand)
+            WebDriverWait(driver, ELEMENT_WAIT_TIME).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "h1"))
+            )
+            verified, evidence = verify_product_identity(driver, mpn, cand)
+            if verified:
+                logging.info(f"MPN {mpn}: matched by product-page identity on {cand} ({evidence})")
+                return cand, "OK (verified by product-page identifier)"
+        except Exception as e:
+            logging.debug(f"MPN {mpn}: candidate verification failed for {cand}: {e}")
+            continue
+
+    logging.warning(
+        f"MPN {mpn}: no exact product URL found in sitemap, search results, predictive search, "
+        "or candidate page verification; skipping"
+    )
+    return "", "NOT FOUND - no exact MPN match"
+
+
+# ---------------- Product Identity Verification ----------------
+
+def _normalise_identifier(value):
+    """Normalize an identifier conservatively for exact comparison."""
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper()).strip()
+
+
+def _collect_product_identifiers(driver):
+    """Collect SKU/MPN identifiers from structured product metadata and explicit SKU elements."""
+    values = []
+    try:
+        blocks = driver.find_elements(By.CSS_SELECTOR, 'script[type="application/ld+json"]')
+        for block in blocks:
+            raw = block.get_attribute("textContent") or ""
+            if not raw.strip():
+                continue
+            try:
+                payload = json.loads(raw)
+            except Exception:
+                continue
+            stack = payload if isinstance(payload, list) else [payload]
+            while stack:
+                obj = stack.pop()
+                if isinstance(obj, list):
+                    stack.extend(obj)
+                elif isinstance(obj, dict):
+                    typ = obj.get("@type", "")
+                    type_values = typ if isinstance(typ, list) else [typ]
+                    if any(
+                        str(t).rstrip("/").split("/")[-1].split("#")[-1].lower() == "product"
+                        for t in type_values
+                    ):
+                        for key in ("sku", "mpn", "productID", "productId"):
+                            val = obj.get(key)
+                            if isinstance(val, (str, int)) and str(val).strip():
+                                values.append(str(val).strip())
+                    stack.extend(v for v in obj.values() if isinstance(v, (dict, list)))
+    except Exception as exc:
+        logging.debug(f"Could not inspect JSON-LD product metadata: {exc}")
+
+    selectors = [
+        '[itemprop="sku"]', '[itemprop="mpn"]',
+        '[data-product-sku]', '[data-sku]', '[data-mpn]',
+        '.product__sku', '.product-sku', '.product__mpn', '.product-mpn',
+        '[class*="product__sku"]', '[class*="product-sku"]',
+    ]
+    for selector in selectors:
+        try:
+            for el in driver.find_elements(By.CSS_SELECTOR, selector):
+                for attr in ("content", "data-product-sku", "data-sku", "data-mpn", "value"):
+                    val = el.get_attribute(attr)
+                    if val and val.strip():
+                        values.append(val.strip())
+                txt = clean(el.get_attribute("textContent"))
+                if txt:
+                    values.append(txt)
+        except Exception:
+            continue
+
+    try:
+        for script in driver.find_elements(By.CSS_SELECTOR, "script"):
+            txt = script.get_attribute("textContent") or ""
+            if not txt:
+                continue
+            if "variantMpnMap" in txt:
+                for m in re.finditer(r'["\']\d+["\']\s*:\s*["\']([^"\']+)["\']', txt):
+                    val = m.group(1).strip()
+                    if val:
+                        values.append(val)
+            if '"sku"' in txt and ("variants" in txt or "product" in txt.lower()):
+                for m in re.finditer(r'"sku"\s*:\s*"([^"]+)"', txt):
+                    val = m.group(1).strip()
+                    if val:
+                        values.append(val)
+    except Exception as exc:
+        logging.debug(f"Could not inspect variant SKU/MPN scripts: {exc}")
+
+    seen, result = set(), []
+    for value in values:
+        norm = _normalise_identifier(value)
+        if norm and norm not in seen:
+            seen.add(norm)
+            result.append(value)
+    return result
+
+
+def verify_product_identity(driver, mpn, product_url=""):
+    """Verify the page using explicit product metadata, with URL-corroborated WARN SKU support."""
+    expected = _normalise_identifier(mpn)
+    found = _collect_product_identifiers(driver)
+    normalized = [(value, _normalise_identifier(value)) for value in found]
+
+    exact = [value for value, norm in normalized if norm == expected]
+    if exact:
+        return True, f"Exact product identifier matched: {exact[0]}"
+
+    url_confirms_mpn = bool(product_url and _slug_has_exact_mpn(product_url, mpn))
+    warn_prefixed = [value for value, norm in normalized if norm == "W36" + expected]
+    if url_confirms_mpn and warn_prefixed:
+        return True, (
+            f"WARN SKU pattern matched: {warn_prefixed[0]} = W36 + {mpn}; "
+            "product URL independently contains the exact MPN"
         )
 
-    return "", "No search results"
+    if found:
+        return False, "Explicit product identifiers found but none matched: " + ", ".join(found[:8])
+    return False, "No explicit SKU/MPN identifier found on the product page; manual verification required"
 
 
 # ---------------- Product Title ----------------
@@ -1041,9 +1220,7 @@ def main(test_mpns=None):
 
                 if not url:
 
-                    logging.warning(
-                        f"MPN {mpn}: {status}"
-                    )
+                    logging.warning(f"MPN {mpn}: {status}")
 
                     log_rows.append({
                         "Inventory Number": inv,
@@ -1051,18 +1228,21 @@ def main(test_mpns=None):
                         "Status": status,
                     })
 
-                    flag(
-                        "Product not found - check"
-                    )
+                    flag("Product not found - check")
+
+                elif not status.startswith("OK"):
+
+                    logging.warning(f"MPN {mpn} needs a manual check: {status} {url}")
+                    log_rows.append({
+                        "Inventory Number": inv,
+                        "MPN": mpn,
+                        "Product Title": "",
+                        "Status": f"Manual review required - product URL not verified ({status})",
+                        "Source URL": url,
+                    })
+                    flag("Product URL not verified - check")
 
                 else:
-
-                    if not status.startswith("OK"):
-
-                        logging.warning(
-                            f"MPN {mpn} needs a manual check: "
-                            f"{status} {url}"
-                        )
 
                     driver.get(url)
 
@@ -1080,56 +1260,37 @@ def main(test_mpns=None):
                     title = scrape_title(driver)
 
                     # -----------------------------------------
-                    # MPN VALIDATION
+                    # MPN VALIDATION (structured metadata)
                     # -----------------------------------------
 
-                    if mpn not in driver.page_source:
-
-                        # Preserve the incorrect title for
-                        # debugging in the application log.
+                    verified, identity_evidence = verify_product_identity(driver, mpn, url)
+                    if not verified:
                         rejected_title = title
-
                         logging.error(
-                            f"MPN {mpn} ({inv}): opened page "
-                            f"'{rejected_title}' does not contain "
-                            f"the MPN. Skipped (wrong product?): {url}"
+                            f"MPN {mpn} ({inv}): product identity verification failed; "
+                            f"no images scraped: {url} | {identity_evidence} | page title '{rejected_title}'"
                         )
-
-                        # IMPORTANT:
-                        # Clear the title so the wrong product
-                        # is not associated with the requested MPN.
-                        title = ""
+                        title = ""  # don't associate wrong product with requested MPN
 
                         log_rows.append({
                             "Inventory Number": inv,
                             "MPN": mpn,
                             "Product Title": "",
-                            "Status": (
-                                "MPN not found on page - "
-                                "skipped (wrong product?)"
-                            ),
+                            "Status": "Manual review required - product identity unverified",
+                            "Note": identity_evidence,
+                            "Source URL": url,
                         })
-
-                        # Product Title will also be blank
-                        # in the Parts To Review sheet.
-                        flag(
-                            "Wrong product opened - check"
-                        )
+                        flag("Wrong product / identity unverified - check")
 
                     else:
-
                         # -------------------------------------
                         # VALID PRODUCT: COLLECT GALLERY IMAGES
                         # -------------------------------------
 
-                        urls, expected = get_gallery_image_urls(
-                            driver
-                        )
-
+                        urls, expected = get_gallery_image_urls(driver)
                         count = len(urls)
 
                         if count <= REVIEW_MAX_IMAGES:
-
                             flag(
                                 "No images"
                                 if count == 0
@@ -1137,51 +1298,30 @@ def main(test_mpns=None):
                             )
 
                         if not urls:
-
-                            logging.warning(
-                                f"MPN {mpn} ({inv}): "
-                                "no gallery images found"
-                            )
-
+                            logging.warning(f"MPN {mpn} ({inv}): no gallery images found")
                             log_rows.append({
                                 "Inventory Number": inv,
                                 "MPN": mpn,
                                 "Product Title": title,
                                 "Status": "No images found",
+                                "Note": identity_evidence,
+                                "Source URL": url,
                             })
 
                         else:
-
-                            if (
-                                expected is not None
-                                and expected != count
-                            ):
-
+                            if expected is not None and expected != count:
                                 logging.warning(
-                                    f"MPN {mpn} ({inv}): "
-                                    f"gallery says {expected} images, "
-                                    f"found {count}"
+                                    f"MPN {mpn} ({inv}): gallery says {expected} images, found {count}"
                                 )
 
-                            print(
-                                f"   -> {title} | {count} images "
-                                f"(gallery says {expected})"
-                            )
+                            print(f"   -> {title} | {count} images (gallery says {expected})")
 
                             # ---------------------------------
                             # DOWNLOAD IMAGES
                             # ---------------------------------
 
-                            for idx, img_url in enumerate(
-                                urls,
-                                start=1,
-                            ):
-
-                                path = image_path(
-                                    inv,
-                                    idx,
-                                )
-
+                            for idx, img_url in enumerate(urls, start=1):
+                                path = image_path(inv, idx)
                                 row = {
                                     "Inventory Number": inv,
                                     "MPN": mpn,
@@ -1192,63 +1332,34 @@ def main(test_mpns=None):
                                 }
 
                                 try:
-
-                                    if (
-                                        SKIP_EXISTING
-                                        and path.exists()
-                                    ):
-
+                                    if SKIP_EXISTING and path.exists():
                                         with Image.open(path) as existing:
-
                                             row.update(
                                                 Width=existing.width,
                                                 Height=existing.height,
                                                 Status="Skipped (already exists)",
+                                                Note=identity_evidence,
                                             )
-
                                     else:
-
-                                        img, note = process_image(
-                                            fetch_bytes(
-                                                driver,
-                                                img_url,
-                                            )
-                                        )
-
-                                        save_image(
-                                            img,
-                                            path,
-                                        )
-
+                                        img, note = process_image(fetch_bytes(driver, img_url))
+                                        save_image(img, path)
                                         row.update(
                                             Width=img.width,
                                             Height=img.height,
                                             Status="OK",
-                                            Note=note,
+                                            Note="; ".join([n for n in [identity_evidence, note] if n]),
                                         )
-
                                         if img.width != TARGET_WIDTH:
-
-                                            row["Status"] = (
-                                                f"CHECK - width is "
-                                                f"{img.width}, not "
-                                                f"{TARGET_WIDTH}"
-                                            )
+                                            row["Status"] = f"CHECK - width is {img.width}, not {TARGET_WIDTH}"
 
                                     print(
-                                        f"      {path.name} "
-                                        f"{row.get('Width')}x"
-                                        f"{row.get('Height')} "
-                                        f"{row['Status']}"
+                                        f"      {path.name} {row.get('Width')}x{row.get('Height')} {row['Status']}"
                                     )
 
                                 except Exception as e:
-
-                                    logging.error(
-                                        f"MPN {mpn} image {idx} failed: {e}"
-                                    )
-
+                                    logging.error(f"MPN {mpn} image {idx} failed: {e}")
                                     row["Status"] = f"ERROR: {e}"
+                                    row["Note"] = identity_evidence
 
                                 log_rows.append(row)
 
@@ -1301,6 +1412,6 @@ if __name__ == "__main__":
     # Uncomment to test selected MPNs.
     #
     #main(test_mpns=["85360", "101450", "80156"])
-
+    main(test_mpns=["110200"])  # Test a few SKUs
     # FULL RUN:
-    main()
+    # main()
